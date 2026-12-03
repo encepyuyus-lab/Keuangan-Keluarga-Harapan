@@ -2005,5 +2005,1192 @@
             document.body.removeChild(textArea);
         }
     </script>
+
+    <!-- KHH SUPABASE CLOUD BRIDGE v1.2.0: original app logic above is preserved -->
+    <script>
+/*
+ * Keuangan Keluarga Harapan — Supabase cloud sync bridge
+ * Version: 1.2.0
+ * Target: existing single-file GitHub Pages app (index.html)
+ *
+ * Requires Supabase JS v2 UMD loaded before this file.
+ * This file intentionally wraps the existing application functions rather
+ * than replacing the app UI or its transaction modules.
+ */
+(() => {
+  'use strict';
+
+  const SUPABASE_URL = 'https://cgyrdmhkvjskbwnqegtg.supabase.co';
+  const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_B2yIwWqh_wLPhqgD0ZjQ-Q_0aBZpexZ';
+  const TABLE_NAME = 'keuangan_akun_data';
+  const RPC_SAVE = 'save_keuangan_payload';
+  const LOCAL_PREFIX = 'keuangan_keluarga_data_';
+  const ACTIVE_SESSION_KEY = 'keuangan_keluarga_active_account_id_v1';
+  const ACCOUNTS_STORAGE_KEY = 'keuangan_keluarga_registered_accounts_v1';
+  const DIRTY_KEY_PREFIX = 'keuangan_keluarga_cloud_dirty_';
+  const CLOUD_VERSION_PREFIX = 'keuangan_keluarga_cloud_version_';
+  const SDK_URL = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js';
+
+  const state = {
+    client: null,
+    user: null,
+    ready: false,
+    version: 0,
+    timer: null,
+    syncing: false,
+    saveAgain: false,
+    conflict: false,
+    original: {},
+    lastCloudUpdatedAt: null,
+    lastSyncAt: null,
+    lastSyncError: null,
+    startupPromise: null,
+    offlineMode: false,
+    networkListenersBound: false,
+    authListenerAttached: false,
+    realtimeChannel: null
+  };
+
+  function normalizeDigits(value) {
+    return String(value || '').replace(/\D/g, '');
+  }
+
+  function toE164(phone) {
+    let digits = normalizeDigits(phone);
+    if (!digits) return '';
+    if (digits.startsWith('0')) digits = `62${digits.slice(1)}`;
+    else if (!digits.startsWith('62')) digits = `62${digits}`;
+    return `+${digits}`;
+  }
+
+  function getCurrentName() {
+    return String(state.user?.user_metadata?.full_name || state.user?.user_metadata?.name || appState?.currentAccount?.name || '').trim();
+  }
+
+  function getCurrentPhone() {
+    return String(state.user?.user_metadata?.phone_display || state.user?.phone || appState?.currentAccount?.phone || '').trim();
+  }
+
+  function defaultPayload() {
+    return {
+      transactions: [],
+      savings: [],
+      loans: [],
+      zisConfig: {
+        zakatActive: false,
+        infaqActive: false,
+        infaqPercent: 2.5,
+        sedekahActive: false,
+        sedekahPercent: 2.5
+      },
+      zisPaidIds: {
+        zakatLastPaidIndex: 0,
+        infaqLastPaidIndex: 0,
+        sedekahLastPaidIndex: 0
+      }
+    };
+  }
+
+  function normalizePayload(value) {
+    const source = value && typeof value === 'object' ? value : {};
+    const defaults = defaultPayload();
+    return {
+      transactions: Array.isArray(source.transactions) ? source.transactions : [],
+      savings: Array.isArray(source.savings) ? source.savings : [],
+      loans: Array.isArray(source.loans) ? source.loans : [],
+      zisConfig: Object.assign({}, defaults.zisConfig, source.zisConfig || {}),
+      zisPaidIds: Object.assign({}, defaults.zisPaidIds, source.zisPaidIds || {})
+    };
+  }
+
+  function readPayloadFromStorage(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      if (!Array.isArray(parsed.transactions) && !Array.isArray(parsed.savings) && !Array.isArray(parsed.loans)) return null;
+      return normalizePayload(parsed);
+    } catch (error) {
+      console.warn('[KHH Cloud] Could not parse local payload:', key, error);
+      return null;
+    }
+  }
+
+  function payloadScore(payload) {
+    if (!payload) return -1;
+    const p = normalizePayload(payload);
+    const activeZis = Object.values(p.zisConfig || {}).filter(Boolean).length;
+    const paidZis = Object.values(p.zisPaidIds || {}).reduce((sum, value) => {
+      return sum + (Array.isArray(value) ? value.length : (Number(value) || 0));
+    }, 0);
+    return p.transactions.length + p.savings.length * 2 + p.loans.length * 2 + activeZis + paidZis;
+  }
+
+  function findBestLocalPayload(fullName, phone) {
+    const normalizedPhone = normalizeDigits(phone);
+    const name = String(fullName || '').trim();
+    const firstName = name.split(/\s+/)[0] || '';
+    const candidateKeys = new Set();
+
+    if (name) {
+      candidateKeys.add(`keuangan_keluarga_${name}`);
+      candidateKeys.add(`keuangan_stable_${name}`);
+      candidateKeys.add(`keuangan_clean_${name.toLowerCase().replace(/\s+/g, '_')}`);
+    }
+    if (firstName) {
+      candidateKeys.add(`keuangan_keluarga_${firstName}`);
+      candidateKeys.add(`keuangan_stable_${firstName}`);
+      candidateKeys.add(`keuangan_clean_${firstName.toLowerCase().replace(/\s+/g, '_')}`);
+    }
+
+    // Recover a local account created by the recently deployed version, but
+    // only when its phone number matches the account being authenticated.
+    try {
+      const accounts = JSON.parse(localStorage.getItem(ACCOUNTS_STORAGE_KEY) || '[]');
+      if (Array.isArray(accounts) && normalizedPhone) {
+        for (const account of accounts) {
+          if (normalizeDigits(account.phone) === normalizedPhone && account.id) {
+            candidateKeys.add(`${LOCAL_PREFIX}${account.id}`);
+          }
+        }
+      }
+    } catch (_) {
+      // Ignore malformed local registry; legacy keys are still checked below.
+    }
+
+    // Include the old active username key only when it agrees with the new
+    // user's full or first name. Never sweep/import another person's account.
+    const oldActive = String(localStorage.getItem('keuangan_keluarga_active_user') || '').trim();
+    if (oldActive && (oldActive.toLowerCase() === name.toLowerCase() || oldActive.toLowerCase() === firstName.toLowerCase())) {
+      candidateKeys.add(`keuangan_keluarga_${oldActive}`);
+    }
+
+    let best = null;
+    let bestKey = null;
+    for (const key of candidateKeys) {
+      const payload = readPayloadFromStorage(key);
+      if (payload && payloadScore(payload) > payloadScore(best)) {
+        best = payload;
+        bestKey = key;
+      }
+    }
+
+    return best ? { payload: best, key: bestKey, score: payloadScore(best) } : null;
+  }
+
+  function preserveLocalRecovery(userId, payload, reason) {
+    if (!payload) return null;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const key = `keuangan_keluarga_recovery_${userId}_${stamp}`;
+    try {
+      localStorage.setItem(key, JSON.stringify({
+        created_at: new Date().toISOString(),
+        reason: reason || 'local-recovery',
+        payload: normalizePayload(payload)
+      }));
+      return key;
+    } catch (error) {
+      console.error('[KHH Cloud] Recovery copy could not be saved:', error);
+      return null;
+    }
+  }
+
+  function preserveConflictLocalCopy(userId, payload) {
+    if (!payload) return null;
+    const key = `keuangan_keluarga_recovery_${userId}_conflict_current`;
+    try {
+      localStorage.setItem(key, JSON.stringify({
+        created_at: new Date().toISOString(),
+        reason: 'conflict-local-copy-latest',
+        payload: normalizePayload(payload)
+      }));
+      return key;
+    } catch (error) {
+      console.error('[KHH Cloud] Conflict recovery copy could not be saved:', error);
+      return null;
+    }
+  }
+
+  function getLocalPayload(userId) {
+    return readPayloadFromStorage(`${LOCAL_PREFIX}${userId}`);
+  }
+
+  function writeLocalPayload(userId, payload) {
+    const normalized = normalizePayload(payload);
+    localStorage.setItem(`${LOCAL_PREFIX}${userId}`, JSON.stringify(normalized));
+    return normalized;
+  }
+
+  function setDirty(userId, value) {
+    const key = `${DIRTY_KEY_PREFIX}${userId}`;
+    if (value) localStorage.setItem(key, '1');
+    else localStorage.removeItem(key);
+  }
+
+  function isDirty(userId) {
+    return localStorage.getItem(`${DIRTY_KEY_PREFIX}${userId}`) === '1';
+  }
+
+  function setVersion(userId, version) {
+    state.version = Number(version || 0);
+    localStorage.setItem(`${CLOUD_VERSION_PREFIX}${userId}`, String(state.version));
+  }
+
+  function showMessage(message, isError = false) {
+    if (typeof window.showAuthAlert === 'function' && document.getElementById('view-auth') && !document.getElementById('view-auth').classList.contains('hidden')) {
+      window.showAuthAlert(message, isError);
+      return;
+    }
+    if (typeof window.showToast === 'function') {
+      window.showToast(message, isError ? 'error' : 'success');
+    } else {
+      console[isError ? 'error' : 'info'](message);
+    }
+  }
+
+  function showAuthView() {
+    const authView = document.getElementById('view-auth');
+    const mainView = document.getElementById('view-main');
+    if (authView) authView.classList.remove('hidden');
+    if (mainView) mainView.classList.add('hidden');
+    if (window.lucide?.createIcons) window.lucide.createIcons();
+  }
+
+  function setCurrentAccount(user) {
+    state.user = user;
+    const metadata = user.user_metadata || {};
+    const phoneDisplay = metadata.phone_display || user.phone || '';
+    const name = metadata.full_name || metadata.name || phoneDisplay || 'Pengguna';
+
+    if (typeof appState !== 'undefined') {
+      appState.currentAccount = {
+        id: user.id,
+        name,
+        phone: phoneDisplay,
+        supabaseUserId: user.id
+      };
+    }
+    localStorage.setItem(ACTIVE_SESSION_KEY, user.id);
+  }
+
+  function payloadFromAppState() {
+    return normalizePayload({
+      transactions: appState.transactions,
+      savings: appState.savings,
+      loans: appState.loans,
+      zisConfig: appState.zisConfig,
+      zisPaidIds: appState.zisPaidIds
+    });
+  }
+
+  function loadPayloadIntoApp(userId, payload) {
+    writeLocalPayload(userId, payload);
+    if (typeof appState !== 'undefined') {
+      appState.currentAccount = {
+        id: userId,
+        name: getCurrentName(),
+        phone: getCurrentPhone(),
+        supabaseUserId: userId
+      };
+    }
+    if (typeof window.loadUserDataFromStorage === 'function') {
+      window.loadUserDataFromStorage();
+    } else {
+      const p = normalizePayload(payload);
+      appState.transactions = p.transactions;
+      appState.savings = p.savings;
+      appState.loans = p.loans;
+      appState.zisConfig = p.zisConfig;
+      appState.zisPaidIds = p.zisPaidIds;
+    }
+  }
+
+  async function fetchCloudRow(userId) {
+    const { data, error } = await state.client
+      .from(TABLE_NAME)
+      .select('user_id, full_name, phone, payload, version, updated_at')
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error) throw error;
+    return data || null;
+  }
+
+  async function savePayload(payload, expectedVersion) {
+    const userId = state.user?.id;
+    if (!userId) throw new Error('Akun belum login ke cloud.');
+    const { data, error } = await state.client.rpc(RPC_SAVE, {
+      p_full_name: getCurrentName(),
+      p_phone: getCurrentPhone(),
+      p_payload: normalizePayload(payload),
+      p_expected_version: Number(expectedVersion || 0)
+    });
+    if (error) throw error;
+    const result = Array.isArray(data) ? data[0] : data;
+    if (!result || typeof result !== 'object') throw new Error('Respons penyimpanan cloud tidak dikenal.');
+    return result;
+  }
+
+  async function bootstrapUserData(user, possibleLegacy) {
+    const userId = user.id;
+    const localBefore = getLocalPayload(userId);
+    const dirtyBefore = isDirty(userId);
+    let row = await fetchCloudRow(userId);
+
+    if (row) {
+      // If this device has unsynced edits and the cloud version has not moved
+      // since those edits began, safely retry the pending save on startup.
+      if (localBefore && dirtyBefore) {
+        const localVersion = Number(localStorage.getItem(`${CLOUD_VERSION_PREFIX}${userId}`) || 0);
+        const cloudVersion = Number(row.version || 0);
+        const samePayload = JSON.stringify(normalizePayload(localBefore)) === JSON.stringify(normalizePayload(row.payload));
+        if (samePayload) {
+          setDirty(userId, false);
+        } else if (localVersion > 0 && localVersion === cloudVersion) {
+          const retry = await savePayload(localBefore, localVersion);
+          if (retry.status === 'saved') {
+            loadPayloadIntoApp(userId, retry.payload || localBefore);
+            setVersion(userId, retry.version);
+            state.lastCloudUpdatedAt = retry.updated_at;
+            setDirty(userId, false);
+            state.ready = true;
+            showMessage('Perubahan lokal yang tertunda berhasil disinkronkan ke cloud.');
+            return;
+          }
+          row = { ...row, payload: retry.payload, version: retry.version, updated_at: retry.updated_at };
+        }
+      }
+
+      // Never replace server data with a blank or older local state. Preserve
+      // any local payload that differs, including stale copies whose dirty flag
+      // may have been lost after a browser restart or a previous app version.
+      if (localBefore && JSON.stringify(normalizePayload(localBefore)) !== JSON.stringify(normalizePayload(row.payload))) {
+        preserveLocalRecovery(userId, localBefore, dirtyBefore ? 'unsynced-local-before-cloud-login' : 'different-local-copy-before-cloud-login');
+      }
+      if (possibleLegacy?.payload &&
+          JSON.stringify(normalizePayload(possibleLegacy.payload)) !== JSON.stringify(normalizePayload(row.payload)) &&
+          payloadScore(possibleLegacy.payload) > payloadScore(normalizePayload(row.payload))) {
+        const localCandidate = normalizePayload(possibleLegacy.payload);
+        const cloudCandidate = normalizePayload(row.payload);
+        const accepted = window.confirm(
+          `Data lokal lama yang berbeda ditemukan (${localCandidate.transactions.length} transaksi, ${localCandidate.savings.length} tabungan, ${localCandidate.loans.length} pinjaman).\n\n` +
+          `Data cloud saat ini memiliki ${cloudCandidate.transactions.length} transaksi, ${cloudCandidate.savings.length} tabungan, dan ${cloudCandidate.loans.length} pinjaman.\n\n` +
+          `Apakah data lokal lama ini benar milik akun Anda dan ingin dijadikan data cloud terbaru? Versi cloud saat ini tetap disimpan di riwayat pemulihan sebelum diganti.`
+        );
+        if (accepted) {
+          const uploaded = await savePayload(localCandidate, Number(row.version || 0));
+          if (uploaded.status === 'saved') {
+            loadPayloadIntoApp(userId, uploaded.payload || localCandidate);
+            setVersion(userId, uploaded.version);
+            state.lastCloudUpdatedAt = uploaded.updated_at;
+            setDirty(userId, false);
+            state.ready = true;
+            showMessage(`Data lokal lama dari ${possibleLegacy.key} berhasil dipindahkan ke cloud. Versi cloud sebelumnya tetap tersimpan di riwayat.`);
+            return;
+          }
+          preserveLocalRecovery(userId, localCandidate, `legacy-import-conflict:${possibleLegacy.key}`);
+          row = { ...row, payload: uploaded.payload || row.payload, version: uploaded.version || row.version, updated_at: uploaded.updated_at || row.updated_at };
+          showMessage('Cloud berubah di perangkat lain saat impor berlangsung. Data lokal lama diamankan sebagai recovery; cloud tidak ditimpa.', true);
+        } else {
+          preserveLocalRecovery(userId, localCandidate, `legacy-local-candidate-declined:${possibleLegacy.key}`);
+          showMessage('Data lokal lama tidak dipindahkan. Salinannya diamankan di perangkat ini; data cloud tetap dipakai.', true);
+        }
+      }
+      loadPayloadIntoApp(userId, row.payload);
+      setVersion(userId, row.version);
+      state.lastCloudUpdatedAt = row.updated_at;
+      setDirty(userId, false);
+      state.ready = true;
+      showMessage('Data akun berhasil dimuat dari cloud.');
+      return;
+    }
+
+    // Existing account with no cloud row yet: prefer a local payload tied to
+    // the matching phone, including the historic first-name key if found.
+    let initial = localBefore;
+    let sourceKey = `${LOCAL_PREFIX}${userId}`;
+    if (!initial && possibleLegacy?.payload) {
+      initial = possibleLegacy.payload;
+      sourceKey = possibleLegacy.key;
+    }
+    if (!initial) initial = defaultPayload();
+
+    loadPayloadIntoApp(userId, initial);
+    const inserted = await savePayload(initial, 0);
+    if (inserted.status === 'saved') {
+      setVersion(userId, inserted.version);
+      setDirty(userId, false);
+      state.lastCloudUpdatedAt = inserted.updated_at;
+      state.ready = true;
+      showMessage(possibleLegacy ? `Data lokal lama dari ${sourceKey} berhasil dipindahkan ke cloud.` : 'Akun cloud siap. Data berikutnya akan tersimpan lintas perangkat.');
+      return;
+    }
+
+    // A row was inserted by another device between the read and write.
+    const fresh = await fetchCloudRow(userId);
+    if (fresh) {
+      if (payloadScore(initial) > payloadScore(normalizePayload(fresh.payload))) {
+        preserveLocalRecovery(userId, initial, 'local-data-not-uploaded-because-cloud-row-already-exists');
+        showMessage('Data cloud sudah ada. Salinan lokal yang belum terunggah diamankan di perangkat ini; cloud tidak ditimpa.', true);
+      }
+      loadPayloadIntoApp(userId, fresh.payload);
+      setVersion(userId, fresh.version);
+      state.lastCloudUpdatedAt = fresh.updated_at;
+      setDirty(userId, false);
+      state.ready = true;
+      return;
+    }
+    throw new Error('Tidak dapat membuat catatan data awal di cloud.');
+  }
+
+  async function unsubscribeRealtime() {
+    if (!state.client || !state.realtimeChannel) return;
+    const channel = state.realtimeChannel;
+    state.realtimeChannel = null;
+    try { await state.client.removeChannel(channel); }
+    catch (error) { console.warn('[KHH Cloud] Realtime unsubscribe failed:', error); }
+  }
+
+  async function subscribeRealtime(userId) {
+    if (!state.client || !userId) return;
+    if (state.realtimeChannel) await unsubscribeRealtime();
+
+    state.realtimeChannel = state.client
+      .channel(`khh-keuangan-${userId}`)
+      .on('postgres_changes', {
+        event: 'UPDATE',
+        schema: 'public',
+        table: TABLE_NAME,
+        filter: `user_id=eq.${userId}`
+      }, (message) => {
+        if (!state.user || state.user.id !== userId) return;
+        const remote = message?.new;
+        const remoteVersion = Number(remote?.version || 0);
+        if (!remote || remoteVersion <= state.version) return;
+        // An in-flight save will receive its own RPC result (or a version
+        // conflict response), so defer to that authoritative response.
+        if (state.syncing) return;
+
+        const localPayload = payloadFromAppState();
+        if (isDirty(userId)) {
+          preserveLocalRecovery(userId, localPayload, 'realtime-change-arrived-while-local-data-dirty');
+          preserveConflictLocalCopy(userId, localPayload);
+          state.conflict = true;
+          setDirty(userId, true);
+          setCloudStatus('Konflik sinkronisasi', true);
+          showConflictPanel(remote.payload, remoteVersion, remote.updated_at);
+          return;
+        }
+
+        try {
+          loadPayloadIntoApp(userId, remote.payload);
+          setVersion(userId, remoteVersion);
+          state.lastCloudUpdatedAt = remote.updated_at;
+          state.lastSyncAt = new Date().toISOString();
+          state.lastSyncError = null;
+          setDirty(userId, false);
+          state.conflict = false;
+          if (typeof window.refreshAppUI === 'function') window.refreshAppUI();
+          setCloudStatus('Perubahan perangkat lain dimuat');
+          showMessage('Perubahan terbaru dari perangkat lain berhasil dimuat.');
+        } catch (error) {
+          handleSyncError(error);
+        }
+      })
+      .subscribe((status, error) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          state.lastSyncError = error?.message || `Realtime ${status}`;
+          setCloudStatus('Realtime terganggu — sinkronisasi tetap tersedia saat menyimpan', true);
+          console.warn('[KHH Cloud] Realtime subscription issue:', status, error);
+        }
+      });
+  }
+
+  async function activateUser(user, legacyCandidate = null) {
+    if (!user) throw new Error('Supabase tidak mengembalikan identitas akun.');
+    state.offlineMode = false;
+    setCurrentAccount(user);
+    state.ready = false;
+    state.conflict = false;
+    await bootstrapUserData(user, legacyCandidate);
+    await subscribeRealtime(user.id);
+    if (typeof window.checkAuthSession === 'function') window.checkAuthSession();
+    installBackupControls();
+    if (typeof window.refreshAppUI === 'function') window.refreshAppUI();
+  }
+
+  function getFormValue(id) {
+    return String(document.getElementById(id)?.value || '').trim();
+  }
+
+  async function verifyPhoneIfNeeded(user, phone) {
+    const token = window.prompt('Nomor HP memerlukan verifikasi SMS. Masukkan kode OTP yang diterima:');
+    if (!token) {
+      showMessage('Akun sudah dibuat, tetapi verifikasi SMS belum selesai. Masuk kembali setelah OTP diverifikasi.', true);
+      return null;
+    }
+    const { data, error } = await state.client.auth.verifyOtp({
+      phone,
+      token: token.trim(),
+      type: 'sms'
+    });
+    if (error) throw error;
+    return data.user || user;
+  }
+
+  async function registerWithSupabase(event) {
+    if (!state.client) return showMessage('Koneksi Supabase sedang disiapkan. Coba kembali sebentar lagi.', true);
+    if (event?.preventDefault) event.preventDefault();
+    if (typeof window.hideAuthAlert === 'function') window.hideAuthAlert();
+
+    const name = getFormValue('reg-name');
+    const phoneDisplay = getFormValue('reg-phone');
+    const phone = toE164(phoneDisplay);
+    const password = String(document.getElementById('reg-password')?.value || '');
+    const confirmation = String(document.getElementById('reg-password-confirm')?.value || '');
+
+    if (name.length < 3) return showMessage('Nama lengkap minimal 3 karakter.', true);
+    if (normalizeDigits(phoneDisplay).length < 8 || !phone) return showMessage('Nomor HP tidak valid.', true);
+    if (password.length < 8) return showMessage('Untuk keamanan akun lintas perangkat, gunakan kata sandi minimal 8 karakter.', true);
+    if (password !== confirmation) return showMessage('Konfirmasi kata sandi tidak cocok.', true);
+
+    const legacyCandidate = findBestLocalPayload(name, phoneDisplay);
+    if (legacyCandidate) {
+      const p = normalizePayload(legacyCandidate.payload);
+      const accepted = window.confirm(
+        `Ditemukan data lokal lama (${p.transactions.length} transaksi, ${p.savings.length} tabungan, ${p.loans.length} pinjaman) pada perangkat ini.\n\nPindahkan data tersebut ke akun cloud nomor ${phoneDisplay}?\n\nPilih Batal jika data itu bukan milik akun Anda. Data lokal tidak akan dihapus.`
+      );
+      if (!accepted) {
+        showMessage('Pendaftaran dibatalkan. Data lokal lama tetap tersimpan dan tidak diubah.', true);
+        return;
+      }
+    }
+    const { data, error } = await state.client.auth.signUp({
+      phone,
+      password,
+      options: {
+        data: {
+          full_name: name,
+          phone_display: phoneDisplay
+        }
+      }
+    });
+    if (error) {
+      if (/phone.*(disabled|provider)|sms.*provider/i.test(error.message || '')) {
+        throw new Error('Pendaftaran nomor HP belum aktif di Supabase. Aktifkan Phone provider dan konfigurasi penyedia SMS pada Authentication → Providers sebelum pendaftaran.');
+      }
+      throw error;
+    }
+
+    let user = data.user;
+    if (!data.session) {
+      user = await verifyPhoneIfNeeded(user, phone);
+      if (!user) return;
+      const { data: sessionData } = await state.client.auth.getSession();
+      if (!sessionData.session) {
+        showMessage('Verifikasi berhasil atau akun dibuat, tetapi sesi belum aktif. Silakan masuk menggunakan nomor HP dan kata sandi.', true);
+        return;
+      }
+      user = sessionData.session.user;
+    }
+
+    await activateUser(user, legacyCandidate);
+    document.getElementById('register-form')?.reset();
+    if (typeof window.showToast === 'function') window.showToast(`Pendaftaran cloud berhasil. Selamat datang, ${name}!`);
+  }
+
+  async function loginWithSupabase(event) {
+    if (!state.client) return showMessage('Koneksi Supabase sedang disiapkan. Coba kembali sebentar lagi.', true);
+    if (event?.preventDefault) event.preventDefault();
+    if (typeof window.hideAuthAlert === 'function') window.hideAuthAlert();
+
+    const identifier = getFormValue('login-identifier');
+    const phone = toE164(identifier);
+    const password = String(document.getElementById('login-password')?.value || '');
+    if (!phone || normalizeDigits(identifier).length < 8 || !password) {
+      return showMessage('Masukkan nomor HP terdaftar dan kata sandi.', true);
+    }
+
+    const { data, error } = await state.client.auth.signInWithPassword({ phone, password });
+    if (error) {
+      if (/invalid login credentials/i.test(error.message || '')) {
+        throw new Error('Nomor HP atau kata sandi tidak cocok. Akun lama yang hanya tersimpan di browser perlu didaftarkan ke sistem cloud satu kali.');
+      }
+      throw error;
+    }
+
+    const legacyCandidate = findBestLocalPayload(data.user.user_metadata?.full_name || '', identifier);
+    await activateUser(data.user, legacyCandidate);
+    document.getElementById('login-form')?.reset();
+    if (typeof window.showToast === 'function') window.showToast(`Selamat datang kembali, ${getCurrentName()}!`);
+  }
+
+  function handleAuthError(error) {
+    console.error('[KHH Cloud] Auth operation failed:', error);
+    const message = error?.message || 'Terjadi kesalahan saat menghubungkan akun.';
+    showMessage(message, true);
+  }
+
+  function scheduleCloudSave() {
+    if (!state.user || !state.ready) return;
+    setDirty(state.user.id, true);
+    if (state.conflict) {
+      // Continue protecting later edits while a conflict is unresolved. The
+      // single stable recovery key is refreshed instead of creating many files.
+      preserveConflictLocalCopy(state.user.id, payloadFromAppState());
+      return;
+    }
+    clearTimeout(state.timer);
+    state.timer = setTimeout(() => syncCurrentPayload().catch(handleSyncError), 900);
+  }
+
+  async function syncCurrentPayload() {
+    if (!state.user || !state.ready || state.conflict) return;
+    if (!navigator.onLine) {
+      setDirty(state.user.id, true);
+      return;
+    }
+    if (state.syncing) {
+      state.saveAgain = true;
+      return;
+    }
+
+    state.syncing = true;
+    try {
+      const localPayload = payloadFromAppState();
+      const response = await savePayload(localPayload, state.version);
+      if (response.status === 'saved') {
+        setVersion(state.user.id, response.version);
+        state.lastCloudUpdatedAt = response.updated_at;
+        state.lastSyncAt = new Date().toISOString();
+        state.lastSyncError = null;
+        setDirty(state.user.id, false);
+        if (state.saveAgain) {
+          state.saveAgain = false;
+          state.syncing = false;
+          return syncCurrentPayload();
+        }
+        setCloudStatus('Tersinkron ke cloud');
+        return;
+      }
+
+      if (response.status === 'conflict') {
+        preserveLocalRecovery(state.user.id, localPayload, 'concurrent-device-version-conflict');
+        preserveConflictLocalCopy(state.user.id, localPayload);
+        state.conflict = true;
+        state.lastSyncError = 'Versi cloud lebih baru; perubahan lokal diamankan dan tidak dikirim agar tidak menimpa data terbaru.';
+        setDirty(state.user.id, true);
+        setCloudStatus('Konflik sinkronisasi', true);
+        showConflictPanel(response.payload, response.version, response.updated_at);
+        return;
+      }
+      throw new Error('Status penyimpanan cloud tidak dikenal.');
+    } finally {
+      state.syncing = false;
+    }
+  }
+
+  function handleSyncError(error) {
+    state.lastSyncError = error?.message || String(error);
+    if (state.user) setDirty(state.user.id, true);
+    setCloudStatus('Belum tersinkron', true);
+    console.error('[KHH Cloud] Sync failed:', error);
+    if (navigator.onLine) showMessage(`Data tersimpan lokal, tetapi belum berhasil disinkronkan: ${state.lastSyncError}`, true);
+  }
+
+  function setCloudStatus(label, warning = false) {
+    let badge = document.getElementById('khh-cloud-status');
+    if (!badge) {
+      const phoneBadge = document.getElementById('user-phone-badge');
+      if (!phoneBadge) return;
+      badge = document.createElement('span');
+      badge.id = 'khh-cloud-status';
+      badge.style.cssText = 'display:block;width:max-content;margin-top:3px;background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;border-radius:999px;padding:2px 7px;font:600 9px Inter,system-ui,sans-serif;';
+      phoneBadge.insertAdjacentElement('afterend', badge);
+    }
+    badge.textContent = label;
+    badge.style.background = warning ? '#fff7ed' : '#ecfdf5';
+    badge.style.color = warning ? '#9a3412' : '#065f46';
+    badge.style.borderColor = warning ? '#fdba74' : '#a7f3d0';
+  }
+
+  function showConflictPanel(cloudPayload, version, updatedAt) {
+    let panel = document.getElementById('khh-cloud-conflict-panel');
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.id = 'khh-cloud-conflict-panel';
+      panel.style.cssText = 'position:fixed;left:12px;right:12px;bottom:76px;z-index:9999;background:#fff7ed;border:1px solid #fdba74;border-radius:14px;padding:14px;box-shadow:0 8px 30px #0002;font:13px Inter,system-ui,sans-serif;color:#7c2d12;';
+      document.body.appendChild(panel);
+    }
+    panel.innerHTML = `
+      <div style="font-weight:800;margin-bottom:6px">Perubahan dari perangkat lain terdeteksi</div>
+      <div style="line-height:1.45;margin-bottom:10px">Salinan lokal sudah diamankan. Data cloud tidak ditimpa. Pilih muat ulang data cloud untuk melanjutkan dari versi terbaru, atau unduh salinan lokal untuk diperiksa.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="khh-conflict-reload" type="button" style="background:#047857;color:white;border:0;border-radius:8px;padding:8px 12px;font-weight:700">Muat data cloud terbaru</button>
+        <button id="khh-conflict-export" type="button" style="background:white;color:#7c2d12;border:1px solid #fdba74;border-radius:8px;padding:8px 12px;font-weight:700">Unduh salinan lokal</button>
+      </div>`;
+    panel.querySelector('#khh-conflict-reload').addEventListener('click', async () => {
+      try {
+        const row = await fetchCloudRow(state.user.id);
+        if (!row) throw new Error('Data cloud tidak ditemukan.');
+        loadPayloadIntoApp(state.user.id, row.payload);
+        setVersion(state.user.id, row.version);
+        state.lastCloudUpdatedAt = row.updated_at;
+        state.conflict = false;
+        setDirty(state.user.id, false);
+        panel.remove();
+        if (typeof window.refreshAppUI === 'function') window.refreshAppUI();
+        setCloudStatus('Tersinkron ke cloud');
+        showMessage('Data cloud terbaru berhasil dimuat.');
+      } catch (error) { handleSyncError(error); }
+    });
+    panel.querySelector('#khh-conflict-export').addEventListener('click', () => exportBackup(true));
+  }
+
+  function exportBackup(recovery = false) {
+    const payload = payloadFromAppState();
+    const backup = {
+      format: 'keuangan-keluarga-harapan-backup',
+      format_version: 1,
+      created_at: new Date().toISOString(),
+      project: 'Keuangan Keluarga Harapan',
+      user_id: state.user?.id || null,
+      full_name: getCurrentName(),
+      phone: getCurrentPhone(),
+      cloud_version: state.version,
+      recovery_copy: Boolean(recovery),
+      payload
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `cadangan-keuangan-keluarga-${new Date().toISOString().slice(0,10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
+
+  function exportRecoveryCopy() {
+    if (!state.user) throw new Error('Masuk ke akun terlebih dahulu.');
+    const prefix = `keuangan_keluarga_recovery_${state.user.id}_`;
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(prefix)) keys.push(key);
+    }
+    const items = keys.map((key) => {
+      try { return { key, value: JSON.parse(localStorage.getItem(key)) }; }
+      catch (_) { return null; }
+    }).filter(Boolean);
+    if (!items.length) {
+      showMessage('Belum ada salinan pemulihan lokal yang tersimpan.');
+      return;
+    }
+    const backup = {
+      format: 'keuangan-keluarga-harapan-recovery',
+      format_version: 1,
+      created_at: new Date().toISOString(),
+      user_id: state.user.id,
+      recovery_items: items
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `pemulihan-lokal-keuangan-keluarga-${new Date().toISOString().slice(0,10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
+
+  async function restoreBackupFile(file) {
+    if (!file || !state.user) throw new Error('Masuk ke akun terlebih dahulu.');
+    const raw = await file.text();
+    let backup = JSON.parse(raw);
+    if (backup.format === 'keuangan-keluarga-harapan-recovery' && Array.isArray(backup.recovery_items)) {
+      const usable = backup.recovery_items.filter((item) => item?.value?.payload);
+      if (!usable.length) throw new Error('Berkas pemulihan tidak berisi payload yang dapat dipulihkan.');
+      let selected = usable[0];
+      if (usable.length > 1) {
+        const labels = usable.map((item, index) => `${index + 1}. ${item.value.reason || item.key}`).join('\n');
+        const choice = Number(window.prompt(`Pilih salinan yang akan dipulihkan:\n${labels}\nMasukkan nomor:`) || '0');
+        if (!choice || !usable[choice - 1]) return;
+        selected = usable[choice - 1];
+      }
+      backup = {
+        format: 'keuangan-keluarga-harapan-backup',
+        format_version: 1,
+        user_id: backup.user_id || null,
+        payload: selected.value.payload
+      };
+    }
+    if (backup.format !== 'keuangan-keluarga-harapan-backup' || !backup.payload || typeof backup.payload !== 'object' || Array.isArray(backup.payload)) {
+      throw new Error('Format berkas cadangan tidak dikenali.');
+    }
+    const hasSupportedData = ['transactions', 'savings', 'loans'].some((key) => Array.isArray(backup.payload[key]));
+    if (!hasSupportedData) {
+      throw new Error('Cadangan tidak memiliki daftar transaksi, tabungan, atau pinjaman yang valid. Data cloud tidak diubah.');
+    }
+    if (backup.user_id && backup.user_id !== state.user.id) {
+      const confirmed = window.confirm('Berkas ini dibuat oleh akun lain. Pulihkan ke akun yang sedang login? Pastikan ini memang data milik Anda.');
+      if (!confirmed) return;
+    }
+    const currentLocal = payloadFromAppState();
+    preserveLocalRecovery(state.user.id, currentLocal, 'before-manual-restore');
+    const restored = normalizePayload(backup.payload);
+    const result = await savePayload(restored, state.version);
+    if (result.status !== 'saved') {
+      preserveLocalRecovery(state.user.id, restored, 'restore-blocked-by-cloud-version-conflict');
+      throw new Error('Pemulihan dibatalkan karena cloud berubah di perangkat lain. Salinan berkas tetap aman; muat data cloud terbaru dulu.');
+    }
+    loadPayloadIntoApp(state.user.id, result.payload || restored);
+    setVersion(state.user.id, result.version);
+    state.lastCloudUpdatedAt = result.updated_at;
+    if (typeof window.refreshAppUI === 'function') window.refreshAppUI();
+    setDirty(state.user.id, false);
+    state.conflict = false;
+    document.getElementById('khh-cloud-conflict-panel')?.remove();
+    setCloudStatus('Tersinkron ke cloud');
+    showMessage('Cadangan berhasil dipulihkan ke akun cloud.');
+  }
+
+  async function listCloudHistory() {
+    if (!state.user) throw new Error('Masuk ke akun terlebih dahulu.');
+    const { data, error } = await state.client
+      .from('keuangan_akun_data_history')
+      .select('version, changed_at, payload')
+      .eq('user_id', state.user.id)
+      .order('version', { ascending: false })
+      .limit(25);
+    if (error) throw error;
+    return Array.isArray(data) ? data : [];
+  }
+
+  async function restoreCloudHistory() {
+    const rows = await listCloudHistory();
+    if (!rows.length) {
+      showMessage('Belum ada riwayat versi cloud. Riwayat akan muncul setelah data berubah dan tersimpan.', true);
+      return;
+    }
+    const labels = rows.map((row, index) => `${index + 1}. Versi ${row.version} — ${new Date(row.changed_at).toLocaleString('id-ID')} — ${row.payload?.transactions?.length || 0} transaksi`).join('\n');
+    const choice = Number(window.prompt(`Pilih versi cloud yang ingin dipulihkan:\n${labels}\n\nMasukkan nomor:`) || '0');
+    if (!choice || !rows[choice - 1]) return;
+    const selected = rows[choice - 1];
+    const current = payloadFromAppState();
+    preserveLocalRecovery(state.user.id, current, `before-cloud-history-restore-v${selected.version}`);
+    const result = await savePayload(normalizePayload(selected.payload), state.version);
+    if (result.status !== 'saved') {
+      preserveLocalRecovery(state.user.id, selected.payload, 'cloud-history-restore-blocked-by-version-conflict');
+      throw new Error('Riwayat tidak dipulihkan karena ada perubahan lebih baru di perangkat lain. Muat data cloud terbaru dahulu.');
+    }
+    loadPayloadIntoApp(state.user.id, result.payload || selected.payload);
+    setVersion(state.user.id, result.version);
+    state.lastCloudUpdatedAt = result.updated_at;
+    if (typeof window.refreshAppUI === 'function') window.refreshAppUI();
+    state.conflict = false;
+    setDirty(state.user.id, false);
+    document.getElementById('khh-cloud-conflict-panel')?.remove();
+    setCloudStatus('Riwayat cloud dipulihkan');
+    showMessage(`Riwayat versi ${selected.version} berhasil dipulihkan. Salinan sebelum pemulihan tetap diamankan.`);
+  }
+
+  function installBackupControls() {
+    const header = document.querySelector('#view-main header');
+    if (!header || document.getElementById('khh-backup-button')) return;
+    const target = header.querySelector('.flex.items-center.gap-2:last-child') || header.lastElementChild;
+    if (!target) return;
+
+    const button = document.createElement('button');
+    button.id = 'khh-backup-button';
+    button.type = 'button';
+    button.title = 'Backup / Pulihkan';
+    button.className = 'p-2 text-gray-800 hover:text-emerald-800 hover:bg-emerald-50 rounded-xl transition-all cursor-pointer font-bold';
+    button.innerHTML = '<i data-lucide="cloud-download" class="w-5 h-5"></i>';
+    button.addEventListener('click', () => {
+      const choice = window.prompt('Ketik 1 Backup JSON, 2 Pulihkan JSON, 3 Unduh salinan recovery lokal, atau 4 Pulihkan riwayat cloud.');
+      if (choice === '1') exportBackup(false);
+      if (choice === '3') exportRecoveryCopy();
+      if (choice === '4') restoreCloudHistory().catch(handleSyncError);
+      if (choice === '2') {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'application/json,.json';
+        input.onchange = async () => {
+          try { await restoreBackupFile(input.files?.[0]); }
+          catch (error) { showMessage(error.message || String(error), true); }
+        };
+        input.click();
+      }
+    });
+    target.insertBefore(button, target.lastElementChild || null);
+    if (window.lucide?.createIcons) window.lucide.createIcons();
+  }
+
+  function installFunctionOverrides() {
+    state.original.checkAuthSession = window.checkAuthSession;
+    state.original.saveToStorage = window.saveToStorage;
+    state.original.handleLogout = window.handleLogout;
+
+    window.checkAuthSession = function () {
+      if ((!state.ready || !state.user) && !state.offlineMode) {
+        showAuthView();
+        return;
+      }
+      if (state.offlineMode) {
+        if (typeof state.original.checkAuthSession === 'function') state.original.checkAuthSession();
+        setCloudStatus(state.user ? 'Offline — perubahan disimpan di perangkat' : 'Akun lokal — belum ditautkan ke cloud', true);
+        return;
+      }
+      if (typeof state.original.checkAuthSession === 'function') {
+        state.original.checkAuthSession();
+      }
+      installBackupControls();
+      setCloudStatus(state.lastSyncError ? 'Belum tersinkron' : 'Terhubung ke cloud', Boolean(state.lastSyncError));
+    };
+
+    window.saveToStorage = function (...args) {
+      const result = typeof state.original.saveToStorage === 'function'
+        ? state.original.saveToStorage.apply(this, args)
+        : undefined;
+      scheduleCloudSave();
+      return result;
+    };
+
+    window.handleRegisterSubmit = function (event) {
+      registerWithSupabase(event).catch(handleAuthError);
+    };
+    window.handleLoginSubmit = function (event) {
+      loginWithSupabase(event).catch(handleAuthError);
+    };
+    window.handleLogout = async function () {
+      try {
+        await unsubscribeRealtime();
+        await state.client.auth.signOut();
+      } catch (error) {
+        console.warn('[KHH Cloud] Sign-out request failed; local session will still be cleared.', error);
+      }
+      state.user = null;
+      state.ready = false;
+      state.version = 0;
+      state.conflict = false;
+      if (typeof appState !== 'undefined') appState.currentAccount = null;
+      localStorage.removeItem(ACTIVE_SESSION_KEY);
+      if (typeof state.original.checkAuthSession === 'function') {
+        state.original.checkAuthSession();
+      } else {
+        showAuthView();
+      }
+    };
+  }
+
+  function bindNetworkListeners() {
+    if (state.networkListenersBound) return;
+    state.networkListenersBound = true;
+
+    window.addEventListener('online', async () => {
+      try {
+        if (!state.client) {
+          state.offlineMode = false;
+          state.startupPromise = start();
+          return;
+        }
+        const { data, error } = await state.client.auth.getSession();
+        if (error) throw error;
+        const user = data.session?.user || state.user;
+        if (!user) {
+          // Do not pretend a legacy browser-only account has become a cloud
+          // account merely because the network is back.
+          if (typeof appState !== 'undefined' && appState.currentAccount) {
+            state.offlineMode = true;
+            setCloudStatus('Akun lokal — belum ditautkan ke cloud', true);
+          } else {
+            state.offlineMode = false;
+            showAuthView();
+          }
+          return;
+        }
+        state.offlineMode = false;
+        if (!state.ready) {
+          const candidate = findBestLocalPayload(
+            user.user_metadata?.full_name || '',
+            user.user_metadata?.phone_display || user.phone || ''
+          );
+          await activateUser(user, candidate);
+          return;
+        }
+        if (isDirty(user.id) && !state.conflict) await syncCurrentPayload();
+      } catch (error) {
+        handleSyncError(error);
+      }
+    });
+
+    window.addEventListener('offline', () => {
+      if (state.user && state.ready) {
+        setCloudStatus('Offline — perubahan disimpan di perangkat', true);
+      }
+    });
+  }
+
+  async function start() {
+    try {
+      if (!window.supabase?.createClient) {
+        await new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = SDK_URL;
+          script.onload = () => {
+            if (window.supabase?.createClient) resolve();
+            else reject(new Error('Pustaka Supabase termuat tetapi fungsi createClient tidak tersedia.'));
+          };
+          script.onerror = () => reject(new Error('Gagal memuat pustaka Supabase JS dari CDN. Periksa koneksi internet atau coba lagi.'));
+          document.head.appendChild(script);
+        });
+      }
+      if (!window.supabase?.createClient) {
+        throw new Error('Supabase JS belum tersedia pada browser.');
+      }
+      state.client = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+        auth: {
+          autoRefreshToken: true,
+          persistSession: true,
+          detectSessionInUrl: true,
+          storageKey: 'khh_supabase_auth_v1'
+        }
+      });
+
+      const loginLabel = Array.from(document.querySelectorAll('#login-form label')).find((el) => /nama lengkap|no\. hp/i.test(el.textContent));
+      const loginInput = document.getElementById('login-identifier');
+      if (loginLabel) loginLabel.textContent = 'Nomor HP Terdaftar';
+      if (loginInput) loginInput.placeholder = 'Masukkan nomor HP terdaftar';
+      const passwordLabel = Array.from(document.querySelectorAll('#register-form label')).find((el) => /kata sandi/i.test(el.textContent));
+      const passwordInput = document.getElementById('reg-password');
+      if (passwordInput) passwordInput.minLength = 8;
+      if (passwordLabel) passwordLabel.textContent = 'Buat Kata Sandi (Min. 8 Karakter)';
+      const { data, error } = await state.client.auth.getSession();
+      if (error) throw error;
+      if (data.session?.user) {
+        const candidate = findBestLocalPayload(
+          data.session.user.user_metadata?.full_name || '',
+          data.session.user.user_metadata?.phone_display || data.session.user.phone || ''
+        );
+        await activateUser(data.session.user, candidate);
+        installBackupControls();
+      } else {
+        state.user = null;
+        state.ready = false;
+        // Preserve legacy local-only accounts on this browser until the user
+        // explicitly connects them to Supabase. This is a local fallback, not
+        // a cloud session and cannot sync to other devices yet.
+        state.offlineMode = true;
+        if (localStorage.getItem(ACTIVE_SESSION_KEY) && typeof state.original.checkAuthSession === 'function') {
+          state.original.checkAuthSession();
+          if (typeof appState !== 'undefined' && appState.currentAccount) {
+            setCloudStatus('Akun lokal — belum ditautkan ke cloud', true);
+            showMessage('Akun lokal masih tersedia di perangkat ini. Keluar lalu daftarkan akun cloud dengan nomor HP yang sama untuk mengaktifkan sinkronisasi antarperangkat.', true);
+          } else {
+            state.offlineMode = false;
+            showAuthView();
+          }
+        } else {
+          state.offlineMode = false;
+          showAuthView();
+        }
+      }
+
+      if (!state.authListenerAttached) {
+        state.client.auth.onAuthStateChange((event, session) => {
+          if (event === 'SIGNED_OUT') {
+            unsubscribeRealtime();
+            state.user = null;
+            state.ready = false;
+            state.version = 0;
+            state.conflict = false;
+            if (typeof appState !== 'undefined') appState.currentAccount = null;
+            showAuthView();
+          }
+        });
+        state.authListenerAttached = true;
+      }
+
+      state.ready = Boolean(state.user && state.ready);
+      console.info('[KHH Cloud] Bridge v1.2.0 initialized.');
+    } catch (error) {
+      console.error('[KHH Cloud] Initialization failed:', error);
+      showMessage(`Koneksi cloud belum siap: ${error.message || error}. Data lokal tidak dihapus.`, true);
+      state.ready = false;
+      state.offlineMode = true;
+      if (state.user) {
+        const cachedVersion = Number(localStorage.getItem(`${CLOUD_VERSION_PREFIX}${state.user.id}`) || 0);
+        state.version = cachedVersion;
+      }
+      // Preserve an already active cloud session's local copy if the network
+      // failed while loading the cloud row. Do not replace it with empty state.
+      let localFallback = null;
+      if (state.user) {
+        localFallback = getLocalPayload(state.user.id) || findBestLocalPayload(
+          state.user.user_metadata?.full_name || '',
+          state.user.user_metadata?.phone_display || state.user.phone || ''
+        )?.payload;
+        if (localFallback) loadPayloadIntoApp(state.user.id, localFallback);
+      }
+      if (state.user && !localFallback) {
+        // A blank dashboard while cloud data is unreachable can be mistaken
+        // for a new account. Hide the workspace until the cloud can be read.
+        if (typeof appState !== 'undefined') appState.currentAccount = null;
+        showAuthView();
+        showMessage('Koneksi cloud belum tersedia dan belum ada salinan lokal akun ini. Data cloud tidak diubah. Sambungkan internet lalu muat ulang untuk mengambil data.', true);
+        return;
+      }
+      // Preserve an already active local session for offline-first use. New
+      // login/registration still requires the cloud Auth service.
+      if ((state.user || localStorage.getItem(ACTIVE_SESSION_KEY)) && typeof state.original.checkAuthSession === 'function') {
+        state.original.checkAuthSession();
+        if (typeof appState !== 'undefined' && appState.currentAccount) {
+          setCloudStatus('Offline — tersimpan di perangkat', true);
+          return;
+        }
+      }
+      showAuthView();
+    }
+  }
+
+  // Avoid double execution if the script tag is accidentally added twice.
+  if (window.__KHH_CLOUD_BRIDGE_INSTALLED__) return;
+  window.__KHH_CLOUD_BRIDGE_INSTALLED__ = true;
+
+  // Keep a small public API for diagnostics and manual recovery.
+  window.KHHCloud = {
+    get status() {
+      return {
+        authenticated: Boolean(state.user),
+        userId: state.user?.id || null,
+        ready: state.ready,
+        version: state.version,
+        conflict: state.conflict,
+        dirty: state.user ? isDirty(state.user.id) : false,
+        lastSyncAt: state.lastSyncAt,
+        lastCloudUpdatedAt: state.lastCloudUpdatedAt,
+        lastSyncError: state.lastSyncError
+      };
+    },
+    syncNow: () => syncCurrentPayload(),
+    exportBackup: () => exportBackup(false),
+    exportRecoveryCopy,
+    listCloudHistory,
+    restoreCloudHistory,
+    restoreBackupFile,
+    signOut: () => window.handleLogout()
+  };
+
+  // Override auth/session hooks synchronously so the old local-only session
+  // cannot briefly expose the app before Supabase restores its real session.
+  installFunctionOverrides();
+  bindNetworkListeners();
+  state.startupPromise = start();
+})();
+
+    </script>
 </body>
 </html>
