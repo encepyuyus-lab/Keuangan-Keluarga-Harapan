@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Cadangkan Keuangan Keluarga</title>
+  <style>
+    :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#15352d;background:#f2f7f5}
+    *{box-sizing:border-box}
+    body{margin:0;padding:20px;max-width:760px;margin-inline:auto}
+    main{background:#fff;border:1px solid #d8e8e1;border-radius:18px;padding:22px;box-shadow:0 8px 26px #1232  }
+    h1{font-size:1.45rem;margin:0 0 8px}
+    p{line-height:1.55}
+    .notice{background:#fff7df;border:1px solid #f1d68b;border-radius:12px;padding:13px;margin:16px 0}
+    .status{padding:13px;border-radius:12px;background:#edf7f2;margin:14px 0;white-space:pre-wrap}
+    button{border:0;border-radius:12px;padding:14px 18px;font-size:1rem;font-weight:700;width:100%;margin-top:10px;background:#087653;color:white}
+    button:disabled{opacity:.45}
+    .secondary{background:#e6efeb;color:#15352d}
+    .small{font-size:.9rem;color:#52665e}
+    ul{padding-left:20px;line-height:1.7}
+    code{overflow-wrap:anywhere}
+  </style>
+</head>
+<body>
+<main>
+  <h1>Cadangan Data Keuangan Keluarga</h1>
+  <p>Halaman ini membaca data aplikasi yang tersimpan di browser ini, lalu membuat berkas cadangan JSON di perangkat. Data tidak dikirim ke server.</p>
+  <div class="notice"><strong>Penting:</strong> buka halaman ini dari browser Vivo yang sama dan profil browser yang biasa dipakai membuka aplikasi Keuangan Keluarga Harapan. Jangan gunakan tab penyamaran. Jangan logout, hapus data, atau bersihkan penyimpanan.</div>
+  <button id="scan">Periksa data yang tersimpan</button>
+  <div id="status" class="status" aria-live="polite">Belum diperiksa.</div>
+  <div id="details"></div>
+  <button id="download" disabled>Unduh cadangan JSON</button>
+  <button class="secondary" id="rescan">Periksa ulang</button>
+  <p class="small">Berkas JSON berisi isi mentah kunci penyimpanan aplikasi yang cocok dengan nama “keuangan”. Simpan berkas ini di tempat aman dan jangan bagikan secara terbuka.</p>
+</main>
+<script>
+(() => {
+  const statusEl = document.getElementById('status');
+  const detailsEl = document.getElementById('details');
+  const downloadBtn = document.getElementById('download');
+  let backup = null;
+
+  function scan() {
+    backup = null;
+    downloadBtn.disabled = true;
+    detailsEl.textContent = '';
+    try {
+      const found = {};
+      const summary = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.toLowerCase().includes('keuangan')) continue;
+        if (/registered_accounts|active_account_id|active_user/i.test(key)) continue;
+        const raw = localStorage.getItem(key);
+        if (raw === null) continue;
+        found[key] = raw;
+        let data = null;
+        try { data = JSON.parse(raw); } catch (_) {}
+        summary.push({
+          key,
+          transactions: Array.isArray(data?.transactions) ? data.transactions.length : null,
+          savings: Array.isArray(data?.savings) ? data.savings.length : null,
+          loans: Array.isArray(data?.loans) ? data.loans.length : null,
+          zis: !!(data?.zisConfig || data?.zisPaidIds || data?.zisPaidIncomeIds),
+          bytes: new Blob([raw]).size
+        });
+      }
+      if (!Object.keys(found).length) {
+        statusEl.textContent = 'Tidak ditemukan kunci data dengan nama “keuangan” pada penyimpanan browser di alamat ini. Jangan menghapus apa pun. Pastikan halaman dibuka dari browser Vivo yang sama dengan aplikasi.';
+        return;
+      }
+      backup = { format: 'cadangan-keuangan-keluarga-v1', waktu: new Date().toISOString(), alamat: location.origin, data: found };
+      const bytes = new Blob([JSON.stringify(backup)]).size;
+      statusEl.textContent = `Ditemukan ${summary.length} kunci data aplikasi. Perkiraan ukuran cadangan: ${(bytes/1024).toFixed(1)} KB. Periksa ringkasan di bawah, lalu unduh cadangan.`;
+      const list = document.createElement('ul');
+      for (const item of summary) {
+        const li = document.createElement('li');
+        const counts = [];
+        if (item.transactions !== null) counts.push(`Transaksi: ${item.transactions}`);
+        if (item.savings !== null) counts.push(`Tabungan: ${item.savings}`);
+        if (item.loans !== null) counts.push(`Pinjaman: ${item.loans}`);
+        if (item.zis) counts.push('Data ZIS terdeteksi');
+        li.textContent = `${item.key} — ${counts.length ? counts.join(' | ') : 'format data belum dikenali'}`;
+        list.appendChild(li);
+      }
+      detailsEl.appendChild(list);
+      downloadBtn.disabled = false;
+    } catch (error) {
+      statusEl.textContent = 'Browser tidak mengizinkan halaman ini membaca penyimpanan situs. Tidak ada data yang diubah. Detail: ' + error;
+    }
+  }
+
+  document.getElementById('scan').addEventListener('click', scan);
+  document.getElementById('rescan').addEventListener('click', scan);
+  downloadBtn.addEventListener('click', () => {
+    if (!backup) return;
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    a.href = url;
+    a.download = `cadangan-keuangan-keluarga-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    statusEl.textContent += '\nPerintah unduh sudah diberikan. Periksa menu Unduhan pada browser Vivo untuk memastikan berkas tersimpan.';
+  });
+})();
+</script>
+</body>
+</html>
