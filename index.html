@@ -2063,6 +2063,22 @@
     return `+${digits}`;
   }
 
+  // Supabase Phone provider requires SMS credentials in this hosted project's
+  // dashboard. Keep the visible app identifier as a phone number, while using
+  // a deterministic, non-routable internal email alias for Supabase Email Auth.
+  // Email confirmation must be OFF in Supabase; no email or SMS is sent.
+  async function phoneToInternalAuthEmail(phone) {
+    const normalized = toE164(phone);
+    if (!normalized) throw new Error('Nomor HP tidak valid.');
+    if (!window.crypto?.subtle || typeof TextEncoder === 'undefined') {
+      throw new Error('Browser ini belum mendukung pengamanan akun. Gunakan browser terbaru melalui koneksi HTTPS.');
+    }
+    const bytes = new TextEncoder().encode(`khh-phone-login-v1:${normalized}`);
+    const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+    const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    return `khh-${hash}@phone-login.invalid`;
+  }
+
   function getCurrentName() {
     return String(state.user?.user_metadata?.full_name || state.user?.user_metadata?.name || appState?.currentAccount?.name || '').trim();
   }
@@ -2523,21 +2539,6 @@
     return String(document.getElementById(id)?.value || '').trim();
   }
 
-  async function verifyPhoneIfNeeded(user, phone) {
-    const token = window.prompt('Nomor HP memerlukan verifikasi SMS. Masukkan kode OTP yang diterima:');
-    if (!token) {
-      showMessage('Akun sudah dibuat, tetapi verifikasi SMS belum selesai. Masuk kembali setelah OTP diverifikasi.', true);
-      return null;
-    }
-    const { data, error } = await state.client.auth.verifyOtp({
-      phone,
-      token: token.trim(),
-      type: 'sms'
-    });
-    if (error) throw error;
-    return data.user || user;
-  }
-
   async function registerWithSupabase(event) {
     if (!state.client) return showMessage('Koneksi Supabase sedang disiapkan. Coba kembali sebentar lagi.', true);
     if (event?.preventDefault) event.preventDefault();
@@ -2565,33 +2566,37 @@
         return;
       }
     }
+    // Auth uses an internal email alias derived from the phone number. The
+    // actual number stays in user metadata and the app's cloud profile.
+    const authEmail = await phoneToInternalAuthEmail(phone);
     const { data, error } = await state.client.auth.signUp({
-      phone,
+      email: authEmail,
       password,
       options: {
         data: {
           full_name: name,
-          phone_display: phoneDisplay
+          phone_display: phoneDisplay,
+          phone_e164: phone,
+          auth_method: 'phone_alias_password'
         }
       }
     });
     if (error) {
-      if (/phone.*(disabled|provider)|sms.*provider/i.test(error.message || '')) {
-        throw new Error('Pendaftaran nomor HP belum aktif di Supabase. Aktifkan Phone provider dan konfigurasi penyedia SMS pada Authentication → Providers sebelum pendaftaran.');
+      if (/email.*(disabled|provider)|signup.*disabled/i.test(error.message || '')) {
+        throw new Error('Login email internal belum aktif. Pastikan Email provider aktif di Supabase.');
       }
       throw error;
     }
 
-    let user = data.user;
     if (!data.session) {
-      user = await verifyPhoneIfNeeded(user, phone);
-      if (!user) return;
-      const { data: sessionData } = await state.client.auth.getSession();
-      if (!sessionData.session) {
-        showMessage('Verifikasi berhasil atau akun dibuat, tetapi sesi belum aktif. Silakan masuk menggunakan nomor HP dan kata sandi.', true);
-        return;
-      }
-      user = sessionData.session.user;
+      showMessage('Supabase belum memberikan sesi. Pastikan Email provider aktif dan Confirm email dimatikan. Aplikasi ini tidak menggunakan SMS maupun email OTP. Jangan ulangi pendaftaran dengan nomor yang sama sebelum pengaturan diperbaiki.', true);
+      return;
+    }
+
+    const user = data.session.user || data.user;
+    if (!user) {
+      showMessage('Akun belum dapat diaktifkan. Periksa pengaturan Phone di Supabase sebelum mencoba kembali.', true);
+      return;
     }
 
     await activateUser(user, legacyCandidate);
@@ -2611,10 +2616,11 @@
       return showMessage('Masukkan nomor HP terdaftar dan kata sandi.', true);
     }
 
-    const { data, error } = await state.client.auth.signInWithPassword({ phone, password });
+    const authEmail = await phoneToInternalAuthEmail(phone);
+    const { data, error } = await state.client.auth.signInWithPassword({ email: authEmail, password });
     if (error) {
       if (/invalid login credentials/i.test(error.message || '')) {
-        throw new Error('Nomor HP atau kata sandi tidak cocok. Akun lama yang hanya tersimpan di browser perlu didaftarkan ke sistem cloud satu kali.');
+        throw new Error('Nomor HP atau kata sandi tidak cocok. Pastikan nomor yang dimasukkan sama dengan saat pendaftaran.');
       }
       throw error;
     }
