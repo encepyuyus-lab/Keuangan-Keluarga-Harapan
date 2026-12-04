@@ -3034,7 +3034,7 @@
         const phone = dialog.querySelector("#khh-reset-phone").value.trim();
         const email = dialog.querySelector("#khh-reset-email").value.trim();
         if (normalizeDigits(phone).length < 8) throw new Error("Masukkan nomor HP terdaftar yang benar.");
-        if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) throw new Error("Masukkan alamat email yang valid.");
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("Masukkan alamat email yang valid.");
         const result = await callRecoveryApi({ action: "request-password-reset", phone, email }, false);
         feedback.textContent = result.message || "Periksa email pemulihan Anda.";
         feedback.className = "text-xs font-semibold rounded-xl p-3 bg-emerald-50 text-emerald-900 border border-emerald-200";
@@ -3060,7 +3060,7 @@
         '<p class="text-[11px] text-gray-500">Kami mengirim tautan verifikasi yang berlaku 20 menit. Email lama tetap aktif sampai email baru diverifikasi.</p>',
       async (dialog, feedback) => {
         const email = dialog.querySelector("#khh-recovery-email").value.trim();
-        if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) throw new Error("Masukkan alamat email yang valid.");
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("Masukkan alamat email yang valid.");
         const result = await callRecoveryApi({ action: "request-email-verification", email }, true);
         feedback.textContent = result.message || "Tautan verifikasi telah dikirim.";
         feedback.className = "text-xs font-semibold rounded-xl p-3 bg-emerald-50 text-emerald-900 border border-emerald-200";
