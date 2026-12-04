@@ -68,24 +68,28 @@ async function sha256Hex(value: string): Promise<string> {
 }
 
 async function sendEmail(to: string, subject: string, html: string) {
-  const apiKey = Deno.env.get("RESEND_API_KEY");
-  const from = Deno.env.get("KHH_FROM_EMAIL");
-  if (!apiKey || !from) {
-    throw new Error("EMAIL_PROVIDER_NOT_CONFIGURED");
+  const endpoint = (Deno.env.get("KHH_GMAIL_WEBAPP_URL") ?? "").trim();
+  const token = (Deno.env.get("KHH_GMAIL_WEBAPP_TOKEN") ?? "").trim();
+  if (!endpoint || !token) throw new Error("GMAIL_MAILER_NOT_CONFIGURED");
+
+  let url: URL;
+  try { url = new URL(endpoint); }
+  catch { throw new Error("GMAIL_MAILER_INVALID_URL"); }
+  if (url.protocol !== "https:" || url.hostname !== "script.google.com" ||
+      !url.pathname.startsWith("/macros/s/") || !url.pathname.endsWith("/exec")) {
+    throw new Error("GMAIL_MAILER_INVALID_URL");
   }
 
-  const response = await fetch("https://api.resend.com/emails", {
+  const response = await fetch(url.toString(), {
     method: "POST",
-    headers: {
-      "Authorization": `Bearer ${apiKey}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({ from, to: [to], subject, html })
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token, to, subject, html })
   });
-
-  if (!response.ok) {
-    // Do not return provider details, email addresses, or tokens to the browser.
-    throw new Error("EMAIL_DELIVERY_FAILED");
+  const responseText = await response.text();
+  let result: { ok?: boolean } | null = null;
+  try { result = JSON.parse(responseText); } catch { result = null; }
+  if (!response.ok || !result?.ok) {
+    throw new Error("GMAIL_MAILER_DELIVERY_FAILED");
   }
 }
 
@@ -166,9 +170,9 @@ async function requestEmailVerification(req: Request, body: Record<string, unkno
       verification_token_hash: null,
       verification_expires_at: null
     }).eq("user_id", user.id);
-    const message = error instanceof Error && error.message === "EMAIL_PROVIDER_NOT_CONFIGURED"
-      ? "Pengiriman email belum diaktifkan. Administrator perlu mengatur RESEND_API_KEY dan KHH_FROM_EMAIL di Supabase."
-      : "Email belum dapat dikirim. Periksa konfigurasi layanan email di Supabase.";
+    const message = error instanceof Error && error.message === "GMAIL_MAILER_NOT_CONFIGURED"
+      ? "Pengirim Gmail belum disambungkan. Administrator perlu mengatur KHH_GMAIL_WEBAPP_URL dan KHH_GMAIL_WEBAPP_TOKEN di Supabase."
+      : "Email belum dapat dikirim melalui Gmail. Periksa deployment Apps Script dan konfigurasi pengirim.";
     return json({ error: "EMAIL_NOT_SENT", message }, 503);
   }
 
@@ -306,7 +310,7 @@ async function requestPasswordReset(body: Record<string, unknown>) {
       reset_expires_at: null,
       reset_consumed_at: null
     }).eq("user_id", userId).eq("reset_token_hash", tokenHash);
-    return json({ error: "EMAIL_NOT_SENT", message: "Email belum dapat dikirim. Periksa konfigurasi layanan email di Supabase." }, 503);
+    return json({ error: "EMAIL_NOT_SENT", message: "Email belum dapat dikirim melalui Gmail. Periksa deployment Apps Script dan konfigurasi pengirim." }, 503);
   }
 
   return json(generic);
