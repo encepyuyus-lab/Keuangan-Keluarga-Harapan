@@ -3103,12 +3103,20 @@
     url.searchParams.delete("khh-reset-password");
     window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
     if (verifyToken) {
-      try {
-        const result = await callRecoveryApi({ action: "verify-email", token: verifyToken }, false);
-        showRecoveryNotice("Email Terverifikasi", result.message || "Email pemulihan berhasil diverifikasi.");
-      } catch (error) {
-        showRecoveryNotice("Verifikasi Belum Berhasil", error?.message || "Tautan tidak valid atau kedaluwarsa. Minta tautan baru setelah masuk ke aplikasi.");
-      }
+      showRecoveryDialog(
+        "Verifikasi Email Pemulihan",
+        "Tekan tombol di bawah untuk mengonfirmasi bahwa Anda dapat membuka alamat email ini.",
+        '<p class="text-xs text-gray-600">Tautan ini hanya berlaku satu kali dan kedaluwarsa dalam 20 menit.</p>',
+        async (dialog, feedback) => {
+          const result = await callRecoveryApi({ action: "verify-email", token: verifyToken }, false);
+          feedback.textContent = result.message || "Email pemulihan berhasil diverifikasi.";
+          feedback.className = "text-xs font-semibold rounded-xl p-3 bg-emerald-50 text-emerald-900 border border-emerald-200";
+          const button = dialog.querySelector("#khh-recovery-submit");
+          button.disabled = true;
+          button.dataset.locked = "1";
+        },
+        "Verifikasi Email"
+      );
     }
     if (resetToken) openPasswordResetDialog(resetToken);
   }
