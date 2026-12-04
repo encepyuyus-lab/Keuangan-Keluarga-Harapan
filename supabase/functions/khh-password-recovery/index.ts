@@ -268,12 +268,13 @@ async function getRecoveryEmailHint(body: Record<string, unknown>) {
 
 async function requestPasswordReset(body: Record<string, unknown>) {
   const phone = normalizePhone(body.phone);
-  const suppliedEmail = normalizeEmail(body.email);
+  // Resolve the destination only from the recovery email previously verified by this account.
+  // Keep the response generic to avoid revealing account existence.
   const generic = {
     ok: true,
-    message: "Jika nomor HP dan email cocok dengan email pemulihan yang sudah diverifikasi, tautan reset akan dikirim ke email tersebut."
+    message: "Jika akun dengan nomor HP ini memiliki email pemulihan terverifikasi, tautan reset akan dikirim ke alamat tersebut."
   };
-  if (phone.length < 8 || !isValidEmail(suppliedEmail)) return json(generic);
+  if (phone.length < 8) return json(generic);
 
   const { data: accounts, error: accountError } = await admin
     .from(APP_DATA_TABLE)
@@ -291,7 +292,7 @@ async function requestPasswordReset(body: Record<string, unknown>) {
   if (recoveryError || !recovery?.verified_at || !recovery.recovery_email) return json(generic);
 
   const email = normalizeEmail(recovery.recovery_email);
-  if (!isValidEmail(email) || suppliedEmail !== email) return json(generic);
+  if (!isValidEmail(email)) return json(generic);
 
   const lastSent = recovery.reset_requested_at ? Date.parse(recovery.reset_requested_at) : 0;
   if (lastSent && Date.now() - lastSent < 60_000) return json(generic);
