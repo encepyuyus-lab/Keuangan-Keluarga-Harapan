@@ -131,6 +131,9 @@
                         <i data-lucide="arrow-right" class="w-4 h-4"></i>
                     </button>
 
+                    <p class="text-[11px] text-center font-semibold pt-1">
+                        <button type="button" id="khh-forgot-password" class="text-emerald-800 font-black hover:underline cursor-pointer">Lupa kata sandi?</button>
+                    </p>
                     <p class="text-[11px] text-center text-gray-500 font-semibold pt-1">
                         Belum punya akun? <button type="button" onclick="switchAuthTab('register')" class="text-emerald-800 font-black hover:underline cursor-pointer">Daftar Baru di sini</button>
                     </p>
@@ -156,6 +159,17 @@
                             </span>
                             <input type="tel" id="reg-phone" required minlength="8" placeholder="Contoh: 08123456789" class="w-full pl-10 pr-4 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-700 focus:bg-white text-gray-900">
                         </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-[11px] font-black uppercase text-gray-700 mb-1">Email Pemulihan (Opsional)</label>
+                        <div class="relative">
+                            <span class="absolute inset-y-0 left-0 pl-3 flex items-center text-emerald-800 font-bold">
+                                <i data-lucide="mail" class="w-4 h-4"></i>
+                            </span>
+                            <input type="email" id="reg-recovery-email" placeholder="nama@email.com" autocomplete="email" class="w-full pl-10 pr-4 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-700 focus:bg-white text-gray-900">
+                        </div>
+                        <p class="text-[10px] text-gray-500 mt-1">Email dapat ditambahkan dan diverifikasi setelah pendaftaran.</p>
                     </div>
 
                     <div>
@@ -2563,6 +2577,7 @@
     const name = getFormValue('reg-name');
     const phoneDisplay = getFormValue('reg-phone');
     const phone = toE164(phoneDisplay);
+    const recoveryEmail = getFormValue('reg-recovery-email');
     const password = String(document.getElementById('reg-password')?.value || '');
     const confirmation = String(document.getElementById('reg-password-confirm')?.value || '');
 
@@ -2617,7 +2632,16 @@
 
     await activateUser(user, legacyCandidate);
     document.getElementById('register-form')?.reset();
-    if (typeof window.showToast === 'function') window.showToast(`Pendaftaran cloud berhasil. Selamat datang, ${name}!`);
+    if (recoveryEmail) {
+      try {
+        await callRecoveryApi({ action: "request-email-verification", email: recoveryEmail }, true);
+        showMessage("Pendaftaran berhasil. Tautan verifikasi email pemulihan sudah dikirim. Periksa kotak masuk atau folder Spam.");
+      } catch (recoveryError) {
+        showMessage("Pendaftaran akun berhasil. Email pemulihan belum dikirim: " + (recoveryError?.message || "pengaturan email belum lengkap") + ". Anda dapat mengaturnya nanti melalui ikon email di bagian atas.", true);
+      }
+    } else if (typeof window.showToast === 'function') {
+      window.showToast(`Pendaftaran cloud berhasil. Selamat datang, ${name}!`);
+    }
   }
 
   async function loginWithSupabase(event) {
@@ -2919,11 +2943,190 @@
     showMessage(`Riwayat versi ${selected.version} berhasil dipulihkan. Salinan sebelum pemulihan tetap diamankan.`);
   }
 
+
+  async function callRecoveryApi(payload, requireAuth = false) {
+    const headers = { "Content-Type": "application/json", "apikey": SUPABASE_PUBLISHABLE_KEY };
+    if (requireAuth) {
+      if (!state.client) throw new Error("Koneksi akun belum siap. Coba lagi.");
+      const { data, error } = await state.client.auth.getSession();
+      if (error || !data.session?.access_token) throw new Error("Sesi login tidak aktif. Masuk kembali untuk mengatur email pemulihan.");
+      headers.Authorization = "Bearer " + data.session.access_token;
+    }
+    const response = await fetch(SUPABASE_URL + "/functions/v1/khh-password-recovery", {
+      method: "POST", headers, body: JSON.stringify(payload), cache: "no-store"
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.message || "Layanan pemulihan belum dapat digunakan.");
+    return result;
+  }
+
+  function showRecoveryDialog(title, description, fieldsHtml, onSubmit, submitText = "Kirim") {
+    document.getElementById("khh-recovery-dialog")?.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "khh-recovery-dialog";
+    overlay.className = "fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4";
+    overlay.innerHTML =
+      '<div class="bg-white text-gray-900 rounded-3xl w-full max-w-sm p-6 shadow-2xl border border-emerald-100">' +
+        '<div class="flex items-start justify-between gap-3 mb-2"><div>' +
+          '<h3 class="font-black text-lg text-emerald-950"></h3><p class="text-xs text-gray-600 mt-1 leading-relaxed"></p>' +
+        '</div><button type="button" id="khh-recovery-close" class="p-2 rounded-xl hover:bg-gray-100 text-gray-500" aria-label="Tutup">' +
+          '<i data-lucide="x" class="w-5 h-5"></i></button></div>' +
+        '<form id="khh-recovery-form" class="space-y-3 mt-4">' + fieldsHtml +
+          '<p id="khh-recovery-feedback" class="hidden text-xs font-semibold rounded-xl p-3"></p>' +
+          '<button type="submit" id="khh-recovery-submit" class="w-full bg-emerald-700 hover:bg-emerald-800 text-white font-bold py-3 rounded-xl shadow-md text-sm"></button>' +
+        '</form></div>';
+    overlay.querySelector("h3").textContent = title;
+    overlay.querySelector("p").textContent = description;
+    overlay.querySelector("#khh-recovery-submit").textContent = submitText;
+    document.body.appendChild(overlay);
+    overlay.querySelector("#khh-recovery-close").addEventListener("click", () => overlay.remove());
+    overlay.addEventListener("click", (event) => { if (event.target === overlay) overlay.remove(); });
+    const form = overlay.querySelector("#khh-recovery-form");
+    if (typeof onSubmit === "function") {
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = overlay.querySelector("#khh-recovery-submit");
+        const feedback = overlay.querySelector("#khh-recovery-feedback");
+        button.disabled = true;
+        button.textContent = "Memproses...";
+        feedback.className = "hidden";
+        try {
+          await onSubmit(overlay, feedback);
+        } catch (error) {
+          feedback.textContent = error?.message || "Terjadi kendala. Silakan coba kembali.";
+          feedback.className = "text-xs font-semibold rounded-xl p-3 bg-red-50 text-red-800 border border-red-200";
+        } finally {
+          if (overlay.isConnected && button.isConnected && button.disabled && !button.dataset.locked) {
+            button.disabled = false;
+            button.textContent = submitText;
+          }
+        }
+      });
+    } else {
+      form.remove();
+    }
+    if (window.lucide?.createIcons) window.lucide.createIcons();
+    return overlay;
+  }
+
+  function showRecoveryNotice(title, message) {
+    const overlay = showRecoveryDialog(title, message, "", null);
+    const panel = overlay.querySelector(".bg-white");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "w-full bg-emerald-700 hover:bg-emerald-800 text-white font-bold py-3 rounded-xl text-sm mt-4";
+    button.textContent = "Mengerti";
+    button.addEventListener("click", () => overlay.remove());
+    panel.appendChild(button);
+  }
+
+  function openForgotPasswordDialog() {
+    const loginValue = document.getElementById("login-identifier")?.value || "";
+    const prefillPhone = /[0-9]/.test(loginValue) ? loginValue : "";
+    showRecoveryDialog(
+      "Lupa Kata Sandi",
+      "Masukkan nomor HP terdaftar dan email pemulihan yang sudah diverifikasi.",
+      '<div><label class="block text-xs font-black uppercase text-gray-700 mb-1">Nomor HP terdaftar</label>' +
+        '<input id="khh-reset-phone" type="tel" required autocomplete="tel" placeholder="Contoh: 08123456789" class="w-full px-4 py-3 bg-gray-50 border border-gray-300 rounded-xl text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-700"></div>' +
+        '<div><label class="block text-xs font-black uppercase text-gray-700 mb-1">Email pemulihan</label>' +
+        '<input id="khh-reset-email" type="email" required autocomplete="email" placeholder="nama@email.com" class="w-full px-4 py-3 bg-gray-50 border border-gray-300 rounded-xl text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-700"></div>',
+      async (dialog, feedback) => {
+        const phone = dialog.querySelector("#khh-reset-phone").value.trim();
+        const email = dialog.querySelector("#khh-reset-email").value.trim();
+        if (normalizeDigits(phone).length < 8) throw new Error("Masukkan nomor HP terdaftar yang benar.");
+        if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) throw new Error("Masukkan alamat email yang valid.");
+        const result = await callRecoveryApi({ action: "request-password-reset", phone, email }, false);
+        feedback.textContent = result.message || "Periksa email pemulihan Anda.";
+        feedback.className = "text-xs font-semibold rounded-xl p-3 bg-emerald-50 text-emerald-900 border border-emerald-200";
+      },
+      "Kirim Tautan Reset"
+    );
+    const phoneInput = document.getElementById("khh-reset-phone");
+    if (phoneInput) phoneInput.value = prefillPhone;
+  }
+
+  async function openRecoveryEmailDialog() {
+    const status = await callRecoveryApi({ action: "recovery-status" }, true);
+    const current = status.verified
+      ? "Email pemulihan aktif: " + status.masked_email + ". Anda dapat menggantinya; alamat baru berlaku setelah diverifikasi."
+      : (status.pending
+          ? "Tautan verifikasi sudah pernah diminta. Periksa email masuk atau folder Spam."
+          : "Tambahkan email aktif yang dapat Anda buka. Email harus diverifikasi sebelum bisa dipakai untuk reset kata sandi.");
+    showRecoveryDialog(
+      "Email Pemulihan",
+      current,
+      '<div><label class="block text-xs font-black uppercase text-gray-700 mb-1">Alamat email aktif</label>' +
+        '<input id="khh-recovery-email" type="email" required autocomplete="email" placeholder="nama@email.com" class="w-full px-4 py-3 bg-gray-50 border border-gray-300 rounded-xl text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-700"></div>' +
+        '<p class="text-[11px] text-gray-500">Kami mengirim tautan verifikasi yang berlaku 20 menit. Email lama tetap aktif sampai email baru diverifikasi.</p>',
+      async (dialog, feedback) => {
+        const email = dialog.querySelector("#khh-recovery-email").value.trim();
+        if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) throw new Error("Masukkan alamat email yang valid.");
+        const result = await callRecoveryApi({ action: "request-email-verification", email }, true);
+        feedback.textContent = result.message || "Tautan verifikasi telah dikirim.";
+        feedback.className = "text-xs font-semibold rounded-xl p-3 bg-emerald-50 text-emerald-900 border border-emerald-200";
+      },
+      "Kirim Verifikasi"
+    );
+  }
+
+  function openPasswordResetDialog(token) {
+    showRecoveryDialog(
+      "Buat Kata Sandi Baru",
+      "Buat kata sandi minimal 8 karakter. Tautan ini hanya dapat digunakan sekali.",
+      '<div><label class="block text-xs font-black uppercase text-gray-700 mb-1">Kata sandi baru</label>' +
+        '<input id="khh-new-password" type="password" required minlength="8" autocomplete="new-password" placeholder="Minimal 8 karakter" class="w-full px-4 py-3 bg-gray-50 border border-gray-300 rounded-xl text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-700"></div>' +
+        '<div><label class="block text-xs font-black uppercase text-gray-700 mb-1">Ulangi kata sandi baru</label>' +
+        '<input id="khh-confirm-password" type="password" required minlength="8" autocomplete="new-password" placeholder="Ulangi kata sandi" class="w-full px-4 py-3 bg-gray-50 border border-gray-300 rounded-xl text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-700"></div>',
+      async (dialog, feedback) => {
+        const password = dialog.querySelector("#khh-new-password").value;
+        const confirm = dialog.querySelector("#khh-confirm-password").value;
+        if (password.length < 8) throw new Error("Kata sandi minimal 8 karakter.");
+        if (password !== confirm) throw new Error("Konfirmasi kata sandi tidak sama.");
+        const result = await callRecoveryApi({ action: "complete-password-reset", token, password }, false);
+        feedback.textContent = result.message || "Kata sandi berhasil diubah.";
+        feedback.className = "text-xs font-semibold rounded-xl p-3 bg-emerald-50 text-emerald-900 border border-emerald-200";
+        dialog.querySelectorAll("input").forEach((el) => el.disabled = true);
+        const button = dialog.querySelector("#khh-recovery-submit");
+        button.disabled = true;
+        button.dataset.locked = "1";
+      },
+      "Simpan Kata Sandi"
+    );
+  }
+
+  async function handleRecoveryUrl() {
+    const url = new URL(window.location.href);
+    const verifyToken = url.searchParams.get("khh-verify-email");
+    const resetToken = url.searchParams.get("khh-reset-password");
+    if (!verifyToken && !resetToken) return;
+    url.searchParams.delete("khh-verify-email");
+    url.searchParams.delete("khh-reset-password");
+    window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+    if (verifyToken) {
+      try {
+        const result = await callRecoveryApi({ action: "verify-email", token: verifyToken }, false);
+        showRecoveryNotice("Email Terverifikasi", result.message || "Email pemulihan berhasil diverifikasi.");
+      } catch (error) {
+        showRecoveryNotice("Verifikasi Belum Berhasil", error?.message || "Tautan tidak valid atau kedaluwarsa. Minta tautan baru setelah masuk ke aplikasi.");
+      }
+    }
+    if (resetToken) openPasswordResetDialog(resetToken);
+  }
+
   function installBackupControls() {
     const header = document.querySelector('#view-main header');
     if (!header || document.getElementById('khh-backup-button')) return;
     const target = header.querySelector('.flex.items-center.gap-2:last-child') || header.lastElementChild;
     if (!target) return;
+
+    const recoveryButton = document.createElement('button');
+    recoveryButton.id = 'khh-recovery-email-button';
+    recoveryButton.type = 'button';
+    recoveryButton.title = 'Email pemulihan akun';
+    recoveryButton.className = 'p-2 text-gray-800 hover:text-emerald-800 hover:bg-emerald-50 rounded-xl transition-all cursor-pointer font-bold';
+    recoveryButton.innerHTML = '<i data-lucide="mail" class="w-5 h-5"></i>';
+    recoveryButton.addEventListener('click', () => openRecoveryEmailDialog().catch(error => showMessage(error.message || String(error), true)));
+    target.insertBefore(recoveryButton, target.lastElementChild || null);
 
     const button = document.createElement('button');
     button.id = 'khh-backup-button';
@@ -3211,6 +3414,8 @@
   installFunctionOverrides();
   bindNetworkListeners();
   state.startupPromise = start();
+  document.getElementById("khh-forgot-password")?.addEventListener("click", openForgotPasswordDialog);
+  handleRecoveryUrl().catch(error => showRecoveryNotice("Pemulihan Akun", error?.message || "Tautan tidak dapat diproses."));
 })();
 
     </script>
