@@ -2639,8 +2639,11 @@
       } catch (recoveryError) {
         showMessage("Pendaftaran akun berhasil. Email pemulihan belum dikirim: " + (recoveryError?.message || "pengaturan email belum lengkap") + ". Anda dapat mengaturnya nanti melalui ikon email di bagian atas.", true);
       }
-    } else if (typeof window.showToast === 'function') {
-      window.showToast(`Pendaftaran cloud berhasil. Selamat datang, ${name}!`);
+    } else {
+      if (typeof window.showToast === 'function') {
+        window.showToast(`Pendaftaran cloud berhasil. Selamat datang, ${name}!`);
+      }
+      await promptRecoveryEmailSetupIfNeeded();
     }
   }
 
@@ -2669,6 +2672,7 @@
     await activateUser(data.user, legacyCandidate);
     document.getElementById('login-form')?.reset();
     if (typeof window.showToast === 'function') window.showToast(`Selamat datang kembali, ${getCurrentName()}!`);
+    await promptRecoveryEmailSetupIfNeeded();
   }
 
   function handleAuthError(error) {
@@ -3018,6 +3022,47 @@
     button.textContent = "Mengerti";
     button.addEventListener("click", () => overlay.remove());
     panel.appendChild(button);
+  }
+
+  function showRecoveryEmailSetupPrompt(pending = false) {
+    const title = pending ? "Verifikasi Email Pemulihan" : "Amankan Akun Anda";
+    const message = pending
+      ? "Pendaftaran email pemulihan belum selesai. Buka email verifikasi dari Keuangan Keluarga di Kotak Masuk atau Spam. Setelah diverifikasi, email tersebut dapat digunakan untuk mengatur ulang kata sandi."
+      : "Akun Anda belum memiliki email pemulihan terverifikasi. Daftarkan email pribadi yang aktif dan dapat Anda buka agar Anda bisa mengatur ulang kata sandi apabila suatu saat lupa. Email ini berbeda dari alamat email pengirim aplikasi.";
+    const overlay = showRecoveryDialog(title, message, "", null);
+    const panel = overlay.querySelector(".bg-white");
+    const actions = document.createElement("div");
+    actions.className = "grid grid-cols-2 gap-2 mt-4";
+
+    const setupButton = document.createElement("button");
+    setupButton.type = "button";
+    setupButton.className = "bg-emerald-700 hover:bg-emerald-800 text-white font-bold py-3 px-3 rounded-xl text-xs";
+    setupButton.textContent = pending ? "Buka Pengaturan Email" : "Daftarkan Email";
+    setupButton.addEventListener("click", () => {
+      overlay.remove();
+      openRecoveryEmailDialog().catch(error => showMessage(error.message || String(error), true));
+    });
+
+    const laterButton = document.createElement("button");
+    laterButton.type = "button";
+    laterButton.className = "bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold py-3 px-3 rounded-xl text-xs";
+    laterButton.textContent = "Nanti";
+    laterButton.addEventListener("click", () => overlay.remove());
+
+    actions.append(setupButton, laterButton);
+    panel.appendChild(actions);
+  }
+
+  async function promptRecoveryEmailSetupIfNeeded() {
+    if (!state.user) return;
+    try {
+      const status = await callRecoveryApi({ action: "recovery-status" }, true);
+      if (status?.verified) return;
+      showRecoveryEmailSetupPrompt(Boolean(status?.pending));
+    } catch (error) {
+      // Do not block a successful login when the optional recovery service is unavailable.
+      console.warn("[KHH Recovery] Could not check recovery-email status:", error);
+    }
   }
 
   function openForgotPasswordDialog() {
