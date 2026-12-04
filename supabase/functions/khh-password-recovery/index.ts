@@ -241,10 +241,13 @@ async function getRecoveryStatus(req: Request) {
 
 async function requestPasswordReset(body: Record<string, unknown>) {
   const phone = normalizePhone(body.phone);
-  const email = normalizeEmail(body.email);
-  // Always return the same success response for unknown/mismatched accounts.
-  const generic = { ok: true, message: "Jika nomor HP dan email cocok dengan akun yang sudah diverifikasi, tautan pemulihan akan dikirim ke email tersebut." };
-  if (phone.length < 8 || !isValidEmail(email)) return json(generic);
+  // Use the recovery email already verified by this account. Keep the response generic
+  // so the endpoint does not reveal whether a phone number has an account or recovery email.
+  const generic = {
+    ok: true,
+    message: "Jika akun dengan nomor HP ini memiliki email pemulihan terverifikasi, tautan reset akan dikirim ke alamat tersebut."
+  };
+  if (phone.length < 8) return json(generic);
 
   const { data: accounts, error: accountError } = await admin
     .from(APP_DATA_TABLE)
@@ -259,9 +262,10 @@ async function requestPasswordReset(body: Record<string, unknown>) {
     .select("recovery_email, verified_at, reset_requested_at")
     .eq("user_id", userId)
     .maybeSingle();
-  if (recoveryError || !recovery?.verified_at || normalizeEmail(recovery.recovery_email) !== email) {
-    return json(generic);
-  }
+  if (recoveryError || !recovery?.verified_at || !recovery.recovery_email) return json(generic);
+
+  const email = normalizeEmail(recovery.recovery_email);
+  if (!isValidEmail(email)) return json(generic);
 
   const lastSent = recovery.reset_requested_at ? Date.parse(recovery.reset_requested_at) : 0;
   if (lastSent && Date.now() - lastSent < 60_000) return json(generic);
