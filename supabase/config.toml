@@ -37,3 +37,6 @@ enable_confirmations = false
 [auth.sms]
 enable_signup = false
 enable_confirmations = false
+
+[functions.khh-password-recovery]
+verify_jwt = false
